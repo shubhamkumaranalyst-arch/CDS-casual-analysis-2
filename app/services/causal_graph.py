@@ -145,6 +145,31 @@ class CausalGraphEngine:
         except nx.NetworkXNoPath:
             return []
 
+
+    def get_upstream_nodes(self, target_kpi_id: str) -> List[str]:
+        if target_kpi_id not in self.graph:
+            return []
+        reverse_graph = self.graph.reverse(copy=True)
+        return sorted(nx.descendants(reverse_graph, target_kpi_id))
+
+    def get_upstream_paths(self, target_kpi_id: str, max_depth: int = 5) -> List[List[str]]:
+        if target_kpi_id not in self.graph:
+            return []
+
+        reverse_graph = self.graph.reverse(copy=True)
+        upstream_nodes = nx.descendants(reverse_graph, target_kpi_id)
+        paths: List[List[str]] = []
+
+        for upstream in upstream_nodes:
+            try:
+                for path in nx.all_simple_paths(self.graph, source=upstream, target=target_kpi_id, cutoff=max_depth):
+                    if len(path) > 1:
+                        paths.append(path)
+            except nx.NetworkXNoPath:
+                continue
+
+        return paths
+
     def serialize(self) -> Dict[str, Any]:
         nodes = [
             {

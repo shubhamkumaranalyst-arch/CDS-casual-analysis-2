@@ -112,6 +112,43 @@ class DecisionEngine:
 
         return actions[:10]
 
+
+    def build_goal_decision(self, goal_result: Dict[str, Any]) -> Dict[str, Any]:
+        required_changes = goal_result.get('required_changes', [])
+        ranked = sorted(required_changes, key=lambda item: abs(item.get('required_change', 0.0)), reverse=True)
+
+        recommendations = []
+        for item in ranked[:10]:
+            kpi_id = item.get('kpi_id')
+            kpi = self.kpis.get(kpi_id, {})
+            kpi_type = kpi.get('kpi_type', 'unknown')
+            priority = 'high' if item.get('confidence', 0.6) > 0.8 else 'medium'
+            recommendations.append(
+                {
+                    'kpi_id': kpi_id,
+                    'kpi_name': kpi.get('name', ''),
+                    'required_change': item.get('required_change', 0.0),
+                    'kpi_type': kpi_type,
+                    'owner': kpi.get('kpi_owner', 'N/A'),
+                    'priority': priority,
+                    'action': self._goal_action(kpi_type),
+                }
+            )
+
+        return {
+            'goal': goal_result.get('goal', {}),
+            'required_changes': required_changes,
+            'causal_paths': goal_result.get('causal_paths', []),
+            'recommendations': recommendations,
+        }
+
+    def _goal_action(self, kpi_type: str) -> str:
+        if kpi_type == 'process':
+            return 'Adjust process compliance controls first; monitor daily drift against target.'
+        if kpi_type == 'exposure':
+            return 'Reduce exposure drivers through workload/device utilization controls.'
+        return 'Coordinate upstream mitigations with KPI owner and reassess after intervention cycle.'
+
     def _safe_shortest_path(self, source: str, target: str) -> List[str]:
         if source not in self.graph or target not in self.graph:
             return []

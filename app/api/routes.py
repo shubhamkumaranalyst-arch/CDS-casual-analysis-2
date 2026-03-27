@@ -20,12 +20,13 @@ causal_engine: CausalGraphEngine | None = None
 simulation_engine: SimulationEngine | None = None
 decision_engine: DecisionEngine | None = None
 governance_engine: GovernanceIntelligence | None = None
+kpi_registry: Dict[str, Dict[str, Any]] = {}
 llm = LlmExplainer()
 
 
 @router.post('/load-kpis')
 async def load_kpis(json_file: UploadFile = None, excel_file: UploadFile = None):
-    global causal_engine, simulation_engine, decision_engine, governance_engine
+    global causal_engine, simulation_engine, decision_engine, governance_engine, kpi_registry
 
     kpis = []
     tmp_files = []
@@ -46,10 +47,10 @@ async def load_kpis(json_file: UploadFile = None, excel_file: UploadFile = None)
         causal_engine = CausalGraphEngine()
         graph = causal_engine.build_graph(classified_kpis)
 
-        kpi_dict = {item['kpi_id']: item for item in classified_kpis}
-        simulation_engine = SimulationEngine(graph, kpi_dict)
-        decision_engine = DecisionEngine(kpi_dict, graph)
-        governance_engine = GovernanceIntelligence(kpi_dict, graph)
+        kpi_registry = {item['kpi_id']: item for item in classified_kpis}
+        simulation_engine = SimulationEngine(graph, kpi_registry)
+        decision_engine = DecisionEngine(kpi_registry, graph)
+        governance_engine = GovernanceIntelligence(kpi_registry, graph)
 
         return {
             'status': 'success',
@@ -93,18 +94,71 @@ async def run_simulation(request: Dict[str, Any]):
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@router.post('/goal-simulate')
+async def goal_simulate(payload: Dict[str, Any]):
+    if simulation_engine is None or decision_engine is None:
+        raise HTTPException(status_code=400, detail='KPIs not loaded')
+
+    goal = payload.get('goal', {})
+    if not isinstance(goal, dict) or not goal:
+        raise HTTPException(status_code=400, detail='goal must be a non-empty object: {"KPI_ID": target_change}')
+
+    try:
+        goal_result = simulation_engine.infer_goal_changes(goal)
+        return decision_engine.build_goal_decision(goal_result)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @router.post('/decision')
 async def get_decision(payload: Dict[str, Any]):
     if decision_engine is None:
         raise HTTPException(status_code=400, detail='KPIs not loaded')
 
-    # Contract: accepts same /simulate structure
-    simulation_result = {
-        'affected_kpis': payload.get('affected_kpis', []),
-    }
-
+    simulation_result = {'affected_kpis': payload.get('affected_kpis', [])}
     try:
         return decision_engine.generate_decision(simulation_result)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post('/scenario')
+async def scenario_simulation(payload: Dict[str, Any]):
+    if simulation_engine is None or decision_engine is None:
+        raise HTTPException(status_code=400, detail='KPIs not loaded')
+
+    query = payload.get('query', '')
+    if not isinstance(query, str) or not query.strip():
+        raise HTTPException(status_code=400, detail='query must be a non-empty string')
+
+    try:
+        intent = llm.extract_scenario_intent(query, kpi_registry)
+        suggested_changes = intent.get('suggested_changes', {})
+
+        validated_changes = {
+            kpi_id: value
+            for kpi_id, value in suggested_changes.items()
+            if kpi_id in kpi_registry and isinstance(value, (int, float))
+        }
+
+        simulation = simulation_engine.simulate(validated_changes)
+        decision = decision_engine.generate_decision({'affected_kpis': simulation.get('affected_kpis', [])})
+        explanation = llm.explain_scenario(
+            {
+                'scenario': query,
+                'interpreted_changes': validated_changes,
+                'simulation': simulation,
+                'decision': decision,
+            }
+        )
+
+        return {
+            'scenario': query,
+            'interpreted_changes': validated_changes,
+            'simulation': simulation,
+            'decision': decision,
+            'explanation': explanation,
+        }
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
