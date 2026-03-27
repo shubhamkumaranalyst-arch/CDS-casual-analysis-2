@@ -1,3 +1,5 @@
+import os
+import tempfile
 from typing import Any, Dict
 
 from fastapi import APIRouter, HTTPException, UploadFile
@@ -15,96 +17,108 @@ router = APIRouter()
 # Global state
 loader = KpiLoader()
 classifier = KpiClassifier()
-causal_engine = None
-simulation_engine = None
-decision_engine = None
-governance_engine = None
+causal_engine: CausalGraphEngine | None = None
+simulation_engine: SimulationEngine | None = None
+decision_engine: DecisionEngine | None = None
+governance_engine: GovernanceIntelligence | None = None
 llm = LlmExplainer()
 
 
-@router.post("/load-kpis")
+@router.post('/load-kpis')
 async def load_kpis(json_file: UploadFile = None, excel_file: UploadFile = None):
-    """Load KPIs from JSON and/or Excel"""
+    """Load KPIs, classify, build causal DAG, and initialize engines."""
     global causal_engine, simulation_engine, decision_engine, governance_engine
 
     kpis = []
+    tmp_files = []
 
     try:
         if json_file:
             content = await json_file.read()
-            with open("temp.json", "wb") as f:
-                f.write(content)
-            kpis.extend(loader.load_json("temp.json"))
+            with tempfile.NamedTemporaryFile(delete=False, suffix='.json') as tmp:
+                tmp.write(content)
+                tmp_files.append(tmp.name)
+            kpis.extend(loader.load_json(tmp_files[-1]))
 
         if excel_file:
             content = await excel_file.read()
-            with open("temp.xlsx", "wb") as f:
-                f.write(content)
-            kpis.extend(loader.load_excel("temp.xlsx"))
+            with tempfile.NamedTemporaryFile(delete=False, suffix='.xlsx') as tmp:
+                tmp.write(content)
+                tmp_files.append(tmp.name)
+            kpis.extend(loader.load_excel(tmp_files[-1]))
 
-        # Classify KPIs
         classified_kpis = classifier.batch_classify(kpis)
 
-        # Build causal graph
         causal_engine = CausalGraphEngine()
         causal_engine.build_graph(classified_kpis)
 
-        # Initialize other engines
         kpis_dict = {kpi['kpi_id']: kpi for kpi in classified_kpis}
-        simulation_engine = SimulationEngine(causal_engine.get_graph(), kpis_dict)
-        decision_engine = DecisionEngine(kpis_dict)
-        governance_engine = GovernanceIntelligence(kpis_dict)
+        graph = causal_engine.get_graph()
+
+        simulation_engine = SimulationEngine(graph, kpis_dict)
+        decision_engine = DecisionEngine(kpis_dict, graph)
+        governance_engine = GovernanceIntelligence(kpis_dict, graph)
 
         return {
             'status': 'success',
             'kpis_loaded': len(classified_kpis),
-            'sample_kpis': classified_kpis[:5]
+            'grouped_systems': causal_engine.serialize().get('grouped_systems', {}),
+            'sample_kpis': classified_kpis[:5],
         }
 
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        for file_path in tmp_files:
+            try:
+                os.remove(file_path)
+            except OSError:
+                pass
 
 
-@router.get("/causal-graph")
+@router.get('/causal-graph')
 async def get_causal_graph():
-    """Get causal graph nodes and edges"""
+    """Get causal graph nodes, edges, and grouped systems."""
     if causal_engine is None:
-        raise HTTPException(status_code=400, detail="KPIs not loaded")
+        raise HTTPException(status_code=400, detail='KPIs not loaded')
 
     return causal_engine.serialize()
 
 
-@router.post("/simulate")
+@router.post('/simulate')
 async def run_simulation(request: Dict[str, Any]):
-    """Run simulation with KPI changes"""
+    """Run intervention simulation and return affected KPIs + causal paths."""
     if simulation_engine is None:
-        raise HTTPException(status_code=400, detail="KPIs not loaded")
+        raise HTTPException(status_code=400, detail='KPIs not loaded')
 
     changes = request.get('changes', {})
-
     try:
         result = simulation_engine.simulate(changes)
-        return result
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        return {
+            'changes': result['changes'],
+            'affected_kpis': result['affected_kpis'],
+            'causal_paths': result['causal_paths'],
+            'contributions': result['contributions'],
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
-@router.post("/decision")
+@router.post('/decision')
 async def get_decision(simulation_result: Dict[str, Any]):
-    """Get decision support from simulation"""
+    """Return causal root causes, chains, and actions."""
     if decision_engine is None:
-        raise HTTPException(status_code=400, detail="KPIs not loaded")
+        raise HTTPException(status_code=400, detail='KPIs not loaded')
 
     try:
-        decision = decision_engine.generate_decision(simulation_result)
-        return decision
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        return decision_engine.generate_decision(simulation_result)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
-@router.post("/explain")
+@router.post('/explain')
 async def get_explanation(context: Dict[str, Any]):
-    """Get LLM explanation"""
+    """Generate structured causal explanation using Ollama only."""
     explanation_type = context.get('type', 'simulation')
 
     try:
@@ -115,18 +129,18 @@ async def get_explanation(context: Dict[str, Any]):
         elif explanation_type == 'governance':
             explanation = llm.explain_governance(context)
         else:
-            raise ValueError("Invalid explanation type")
+            raise ValueError('Invalid explanation type')
 
         return {'explanation': explanation}
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
-@router.get("/governance")
+@router.get('/governance')
 async def get_governance_status():
-    """Get compliance and governance status"""
+    """Get compliance results linked to downstream causal risk impacts."""
     if governance_engine is None:
-        raise HTTPException(status_code=400, detail="KPIs not loaded")
+        raise HTTPException(status_code=400, detail='KPIs not loaded')
 
     try:
         compliance = governance_engine.check_compliance()
@@ -136,16 +150,16 @@ async def get_governance_status():
             'compliance': compliance,
             'violations': violations,
             'risk_summary': {
-                'high_risk': len([v for v in violations if governance_engine.get_kpi_risk_level(v['kpi_id']) == 'high']),
-                'medium_risk': len([v for v in violations if governance_engine.get_kpi_risk_level(v['kpi_id']) == 'medium']),
-                'low_risk': len([v for v in violations if governance_engine.get_kpi_risk_level(v['kpi_id']) == 'low'])
-            }
+                'high_risk': len([v for v in violations if v.get('risk_level') == 'high']),
+                'medium_risk': len([v for v in violations if v.get('risk_level') == 'medium']),
+                'low_risk': len([v for v in violations if v.get('risk_level') == 'low']),
+            },
+            'causal_impact': compliance.get('causal_impact', {}),
         }
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
-@router.get("/health")
+@router.get('/health')
 async def health_check():
-    """Health check"""
     return {'status': 'ok'}
