@@ -14,7 +14,6 @@ from services.simulation import SimulationEngine
 
 router = APIRouter()
 
-# Global state
 loader = KpiLoader()
 classifier = KpiClassifier()
 causal_engine: CausalGraphEngine | None = None
@@ -26,38 +25,31 @@ llm = LlmExplainer()
 
 @router.post('/load-kpis')
 async def load_kpis(json_file: UploadFile = None, excel_file: UploadFile = None):
-    """Load KPIs, classify, build causal DAG, and initialize engines."""
     global causal_engine, simulation_engine, decision_engine, governance_engine
 
     kpis = []
     tmp_files = []
-
     try:
         if json_file:
-            content = await json_file.read()
             with tempfile.NamedTemporaryFile(delete=False, suffix='.json') as tmp:
-                tmp.write(content)
+                tmp.write(await json_file.read())
                 tmp_files.append(tmp.name)
             kpis.extend(loader.load_json(tmp_files[-1]))
 
         if excel_file:
-            content = await excel_file.read()
             with tempfile.NamedTemporaryFile(delete=False, suffix='.xlsx') as tmp:
-                tmp.write(content)
+                tmp.write(await excel_file.read())
                 tmp_files.append(tmp.name)
             kpis.extend(loader.load_excel(tmp_files[-1]))
 
         classified_kpis = classifier.batch_classify(kpis)
-
         causal_engine = CausalGraphEngine()
-        causal_engine.build_graph(classified_kpis)
+        graph = causal_engine.build_graph(classified_kpis)
 
-        kpis_dict = {kpi['kpi_id']: kpi for kpi in classified_kpis}
-        graph = causal_engine.get_graph()
-
-        simulation_engine = SimulationEngine(graph, kpis_dict)
-        decision_engine = DecisionEngine(kpis_dict, graph)
-        governance_engine = GovernanceIntelligence(kpis_dict, graph)
+        kpi_dict = {item['kpi_id']: item for item in classified_kpis}
+        simulation_engine = SimulationEngine(graph, kpi_dict)
+        decision_engine = DecisionEngine(kpi_dict, graph)
+        governance_engine = GovernanceIntelligence(kpi_dict, graph)
 
         return {
             'status': 'success',
@@ -65,50 +57,51 @@ async def load_kpis(json_file: UploadFile = None, excel_file: UploadFile = None)
             'grouped_systems': causal_engine.serialize().get('grouped_systems', {}),
             'sample_kpis': classified_kpis[:5],
         }
-
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     finally:
-        for file_path in tmp_files:
+        for path in tmp_files:
             try:
-                os.remove(file_path)
+                os.remove(path)
             except OSError:
                 pass
 
 
 @router.get('/causal-graph')
 async def get_causal_graph():
-    """Get causal graph nodes, edges, and grouped systems."""
     if causal_engine is None:
         raise HTTPException(status_code=400, detail='KPIs not loaded')
-
     return causal_engine.serialize()
 
 
 @router.post('/simulate')
 async def run_simulation(request: Dict[str, Any]):
-    """Run intervention simulation and return affected KPIs + causal paths."""
     if simulation_engine is None:
         raise HTTPException(status_code=400, detail='KPIs not loaded')
 
     changes = request.get('changes', {})
+    if not isinstance(changes, dict):
+        raise HTTPException(status_code=400, detail='changes must be a key-value object of KPI deltas')
+
     try:
         result = simulation_engine.simulate(changes)
         return {
-            'changes': result['changes'],
-            'affected_kpis': result['affected_kpis'],
-            'causal_paths': result['causal_paths'],
-            'contributions': result['contributions'],
+            'affected_kpis': result.get('affected_kpis', []),
+            'causal_paths': result.get('causal_paths', []),
         }
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.post('/decision')
-async def get_decision(simulation_result: Dict[str, Any]):
-    """Return causal root causes, chains, and actions."""
+async def get_decision(payload: Dict[str, Any]):
     if decision_engine is None:
         raise HTTPException(status_code=400, detail='KPIs not loaded')
+
+    # Contract: accepts same /simulate structure
+    simulation_result = {
+        'affected_kpis': payload.get('affected_kpis', []),
+    }
 
     try:
         return decision_engine.generate_decision(simulation_result)
@@ -118,18 +111,24 @@ async def get_decision(simulation_result: Dict[str, Any]):
 
 @router.post('/explain')
 async def get_explanation(context: Dict[str, Any]):
-    """Generate structured causal explanation using Ollama only."""
     explanation_type = context.get('type', 'simulation')
+
+    explain_payload = {
+        'kpi_id': context.get('kpi_id', ''),
+        'affected_kpis': context.get('affected_kpis', []),
+        'root_causes': context.get('root_causes', []),
+        'recommended_actions': context.get('recommended_actions', []),
+    }
 
     try:
         if explanation_type == 'simulation':
-            explanation = llm.explain_simulation(context)
+            explanation = llm.explain_simulation(explain_payload)
         elif explanation_type == 'decision':
-            explanation = llm.explain_decision(context)
+            explanation = llm.explain_decision(explain_payload)
         elif explanation_type == 'governance':
-            explanation = llm.explain_governance(context)
+            explanation = llm.explain_governance(explain_payload)
         else:
-            raise ValueError('Invalid explanation type')
+            raise HTTPException(status_code=400, detail='Invalid explanation type')
 
         return {'explanation': explanation}
     except Exception as exc:
@@ -138,22 +137,15 @@ async def get_explanation(context: Dict[str, Any]):
 
 @router.get('/governance')
 async def get_governance_status():
-    """Get compliance results linked to downstream causal risk impacts."""
     if governance_engine is None:
         raise HTTPException(status_code=400, detail='KPIs not loaded')
 
     try:
         compliance = governance_engine.check_compliance()
         violations = governance_engine.flag_violations()
-
         return {
             'compliance': compliance,
             'violations': violations,
-            'risk_summary': {
-                'high_risk': len([v for v in violations if v.get('risk_level') == 'high']),
-                'medium_risk': len([v for v in violations if v.get('risk_level') == 'medium']),
-                'low_risk': len([v for v in violations if v.get('risk_level') == 'low']),
-            },
             'causal_impact': compliance.get('causal_impact', {}),
         }
     except Exception as exc:
